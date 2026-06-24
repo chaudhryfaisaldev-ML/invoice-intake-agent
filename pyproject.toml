@@ -1,0 +1,12 @@
+[project]
+name = "invoice-intake-agent"
+version = "0.1.0"
+description = "OpenAI Agents SDK pipeline for automated vendor invoice intake"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai-agents>=0.0.9",
+    "openai>=1.52.0",
+    "pymupdf>=1.24.0",
+    "python-dotenv>=1.0.0",
+]
