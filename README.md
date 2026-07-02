@@ -4,7 +4,9 @@ An automated invoice processing pipeline built with the **OpenAI Agents SDK**.
 
 Given an inbound email (JSON) and its PDF attachment, the agent:
 1. Extracts structured invoice data from the PDF — including fields embedded only in images (e.g. the invoice-number header image / barcode)
-2. Generates a Customer Service notification: a human-readable email summary **and** a structured JSON payload ready for downstream AP processing
+2. Generates a **Customer Service** notification: a human-readable summary **and** a structured JSON payload ready for downstream processing (AP, receiving, approvals)
+
+See [DESIGN_NOTES.md](DESIGN_NOTES.md) for the architecture, cost-control choices, and known limitations.
 
 ---
 
@@ -14,7 +16,7 @@ Given an inbound email (JSON) and its PDF attachment, the agent:
 |------|---------|
 | Python | ≥ 3.11 |
 | [uv](https://docs.astral.sh/uv/) | latest |
-| OpenAI API key | with access to `gpt-5-mini` / `gpt-5-nano` (or the models specified in your `.env`) |
+| OpenAI API key | with access to `gpt-5-mini` and `gpt-5-nano` — the only two models this assignment permits |
 
 ---
 
@@ -45,15 +47,12 @@ Edit `.env` and set your API key:
 OPENAI_API_KEY=sk-...
 ```
 
-Optional model overrides (defaults shown):
+Optional model overrides (defaults shown — both are within the assignment's allowed model list):
 
 ```
-AGENT_MODEL=gpt-4o-mini
-VISION_MODEL=gpt-4o-mini
+AGENT_MODEL=gpt-5-nano   # orchestration: decides which tool to call next
+VISION_MODEL=gpt-5-mini  # vision OCR + structured extraction
 ```
-
-> The assignment specifies `gpt-4o-mini` and `gpt-4o-nano`. Update the env vars
-> to match whichever model names your API key supports.
 
 ### 4. Place input files
 
@@ -75,25 +74,45 @@ Sample files are already included in `data/`.
 uv run python main.py --email ./data/input_email.json
 ```
 
+Optional flags:
+
+```bash
+# Write output somewhere other than ./output
+uv run python main.py --email ./data/input_email.json --output-dir ./tmp_output
+
+# Run extraction + validation but don't write files — print what would be written
+uv run python main.py --email ./data/input_email.json --dry-run
+```
+
+### Run the tests
+
+```bash
+uv run pytest
+```
+
+Validators, email-parsing, and the notification tool are unit-tested without hitting the OpenAI API (the notification tool is a deterministic template, not an LLM call). Only `extract_invoice_data` needs a live API key, so it's exercised via the end-to-end run above rather than in the test suite.
+
 ---
 
 ## Output
 
-Both files are written to `output/` (created automatically):
+Both files are written to `output/` (or `--output-dir`, created automatically):
 
 | File | Description |
 |------|-------------|
-| `output/outbound_email.txt` | Human-readable CS notification with labelled sections |
-| `output/outbound_email.json` | Structured JSON payload for downstream AP processing |
+| `output/outbound_email.txt` | Human-readable Customer Service notification with labelled sections |
+| `output/outbound_email.json` | Structured JSON payload for downstream processing |
 
 The JSON payload shape:
 
 ```json
 {
   "notification_type": "invoice_intake",
-  "generated_for": "accounts_payable",
+  "generated_for": "customer_service_invoice_intake",
   "source_email": { "subject": "...", "requester_name": "...", "requester_email": "..." },
   "duplicate_warning": "...",
+  "validation": { "status": "passed | needs_review", "warnings": ["..."] },
+  "source_map": { "invoice_number": "page_1_image_1", "subtotal": "page_4_text", "...": "..." },
   "action_required": [ "..." ],
   "invoice": {
     "vendor_name": "...",
@@ -101,7 +120,7 @@ The JSON payload shape:
     "invoice_date": "...",
     "due_date": "...",
     "payment_terms": "...",
-    "currency": "CAD",
+    "currency": "...",
     "customer_po_number": "...",
     "subtotal": "...",
     "total_tax": "...",
@@ -115,19 +134,28 @@ The JSON payload shape:
 }
 ```
 
+`validation` and `source_map` are computed deterministically in Python, not by the LLM — see [DESIGN_NOTES.md](DESIGN_NOTES.md#validation) for what's checked.
+
 ---
 
 ## Project structure
 
 ```
 invoice-intake-agent/
-├── main.py              # Entry point, agent definition, and both tools
-├── pyproject.toml       # uv project manifest
-├── .env.example         # Environment variable template
+├── main.py                    # Entry point: CLI, email parsing, agent definition/run
+├── schemas.py                 # Shared field lists + extraction prompt template
+├── validators.py              # Deterministic invoice validation (no LLM)
+├── tools/
+│   ├── pdf_extraction.py      # Tool 1: PDF text + image OCR + structured extraction
+│   └── notification.py        # Tool 2: deterministic CS notification template
+├── tests/                     # pytest — validators, email parsing, notification tool
+├── pyproject.toml             # uv project manifest
+├── .env.example                # Environment variable template
 ├── .gitignore
 ├── README.md
-├── data/                # Input files (email JSON + PDF)
-└── output/              # Generated at runtime (gitignored)
+├── DESIGN_NOTES.md
+├── data/                       # Input files (email JSON + PDF)
+└── output/                     # Generated at runtime (gitignored)
 ```
 
 ---
@@ -138,32 +166,56 @@ invoice-intake-agent/
 Email JSON
     │
     ▼
-main.py  ──parses──►  sender context + PDF path
+main.py  ──parses──►  sender context + PDF path + PO reference (regex)
     │
     ▼
-Agent (InvoiceIntakeAgent)
+Agent (InvoiceIntakeAgent, model = AGENT_MODEL)
     │
     ├─[tool 1]──► extract_invoice_data(pdf_path)
-    │               • PyMuPDF extracts all text from every page
+    │               • PyMuPDF extracts page-marked text (budget-capped, keyword
+    │                 fallback for late pages instead of a blind character cutoff)
     │               • PyMuPDF extracts every embedded image
-    │               • OpenAI vision (detail=low) OCRs each image
-    │                 → captures invoice number even if only in a barcode image
+    │               • OpenAI vision (VISION_MODEL, detail=low) OCRs each image
     │               • LLM consolidates text + image data → structured JSON
+    │                 + a self-reported source_map, which is then checked
+    │                 against the actual page/image text
+    │               • Result is cached in-process — NOT re-sent as a tool
+    │                 argument, so the agent never has to retype a multi-KB
+    │                 JSON blob (expensive and, on a small routing model,
+    │                 unreliable)
     │
-    └─[tool 2]──► send_cs_notification(invoice_json, ...)
-                    • LLM generates human-readable email with labelled sections
-                    • Code builds structured JSON payload
-                    • Writes output/outbound_email.txt + output/outbound_email.json
+    └─[tool 2]──► send_cs_notification(original_subject, requester_name, ...)
+                    • Reads the cached extraction result
+                    • Runs deterministic validation (validators.py)
+                    • Builds the human-readable + JSON output from a Python
+                      template (no LLM call — zero extra tokens, no risk of
+                      the model inventing wording or hardcoding assumptions)
+                    • Writes output/outbound_email.txt + .json
 ```
 
-### Model notes
+### Model & cost notes
 
-- Models: `gpt-5-mini` (agent + vision + extraction) and `gpt-5-nano` available as override
-- `gpt-5-mini` is a **reasoning model** — it spends tokens on internal chain-of-thought before producing output. `max_completion_tokens` limits are set high to allow for that overhead. If you switch to a non-reasoning model (e.g. `gpt-4o-mini`), you can lower those limits significantly
-- Vision calls use `detail: "low"` — sufficient for invoice barcode/text extraction, lower cost
-- Extraction uses `response_format: json_object` — guaranteed valid JSON, no post-processing loops
-- Agent SDK configured with `set_default_openai_api("chat_completions")` for maximum key compatibility
-- Agent is instructed to call each tool exactly once
+- Only `gpt-5-mini` and `gpt-5-nano` are used, per the assignment's model constraint.
+- `AGENT_MODEL` (default `gpt-5-nano`) only makes routing decisions (call tool 1, check for an error, call tool 2) — a cheap model is sufficient since it never has to reproduce large data.
+- `VISION_MODEL` (default `gpt-5-mini`) does the actual vision OCR and structured extraction — the only two calls per invoice, one for images and one for the final consolidated JSON.
+- `send_cs_notification` makes **zero** LLM calls — it's a template. Overall the pipeline makes at most 1 (extraction agent turn) + 1 (per embedded image) + 1 (structured extraction) + 1 (notification agent turn) ≈ 4 model calls for a typical single-image invoice.
+- `max_turns=4` is set on `Runner.run` so a stuck agent fails fast instead of looping.
+- Page text sent to the extraction prompt is capped (`MAX_TEXT_CHARS` in `tools/pdf_extraction.py`) with a keyword-line fallback for pages beyond the cap, instead of either a large blind prompt dump or silently losing late-page data.
+
+---
+
+## Validation
+
+`validators.py` runs deterministic checks over the extracted JSON — no LLM involved:
+
+- Required fields present (vendor, invoice number, dates, currency, totals)
+- `sum(line_items.line_total) ≈ subtotal`
+- `sum(taxes.tax_amount) ≈ total_tax`
+- `subtotal + total_tax ≈ total_due`
+- Dates are parseable
+- The PDF's `customer_po_number` matches any PO number found in the email subject/body (regex-extracted in `main.py`)
+
+Results land in `validation: {status, warnings}` in the output JSON and in a VALIDATION section of the text email, so a reviewer sees exactly what to double-check instead of trusting the extraction blindly.
 
 ---
 
@@ -172,9 +224,15 @@ Agent (InvoiceIntakeAgent)
 | Scenario | Behaviour |
 |----------|-----------|
 | Email file not found | Exits with clear message |
-| No PDF attachment in email | Exits with clear message |
+| Email file is not valid JSON | Exits with clear message |
+| No PDF attachment in email (content-type checked case-insensitively) | Exits with clear message |
+| Multiple PDF attachments | Warns and uses the first |
 | PDF file not found alongside email | Exits with path hint |
-| PDF cannot be opened by PyMuPDF | Returns error JSON from tool |
-| Image extraction fails for one image | Logs inline; extraction continues |
-| Invoice JSON malformed in notification tool | Stores raw snippet, continues |
-| `OPENAI_API_KEY` missing | RuntimeError with `.env` reminder |
+| PDF cannot be opened by PyMuPDF | `extract_invoice_data` returns an error JSON |
+| PDF has no extractable text or images | `extract_invoice_data` returns an error JSON |
+| Vision/extraction OpenAI call fails (rate limit, timeout, etc.) | Caught; returns an error JSON instead of crashing |
+| Upstream extraction failed | `send_cs_notification` detects the error and **refuses to write output** rather than generating a notification from incomplete data |
+| `invoice_json` cache missing/invalid | `send_cs_notification` returns an error JSON instead of crashing |
+| Output directory not writable | Returns an error JSON instead of a raw traceback |
+| `OPENAI_API_KEY` missing | `RuntimeError` with a `.env` reminder |
+| Agent loops without finishing | `max_turns=4` raises `MaxTurnsExceeded`, caught and reported |
