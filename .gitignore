@@ -25,3 +25,8 @@ dist/
 .idea/
 .vscode/
 *.swp
+
+# Stray local copies of the assignment input files (canonical copies live in data/)
+/Assignment Description.docx
+/Email.json
+/Invoice.pdf
